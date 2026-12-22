@@ -1,3 +1,4 @@
+import ui
 import logging
 import sqlite3
 from tkcalendar import Calendar
@@ -11,7 +12,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from database import Database, STATUSES, DONE, CANCELLED, LATE
 
-FORMAT = "%d.%m.%Y %H:%M"
+FORMAT = "%d.%m.%Y %H:%M:%S"
 
 
 def display(row):
@@ -27,65 +28,27 @@ class App:
         self.failed = False
         root.report_callback_exception = self.error
         self.popup = None
-        root.title("Мои напоминания 2.0")
-        root.geometry("940x630")
-        root.minsize(840, 550)
-        style = ttk.Style()
-        style.configure("Treeview", rowheight=30)
-        frame = ttk.Frame(root, padding=18)
-        frame.pack(fill="both", expand=True)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(5, weight=1)
-        ttk.Label(frame, text="Заголовок").grid(row=0, column=0, sticky="w")
-        self.title = ttk.Entry(frame)
-        self.title.grid(row=1, column=0, sticky="ew", padx=(0, 12))
-        ttk.Label(frame, text="Дата и время (ДД.ММ.ГГГГ ЧЧ:ММ)").grid(row=0, column=1)
-        dates = ttk.Frame(frame)
-        dates.grid(row=1, column=1, sticky="ew")
-        self.date = ttk.Entry(dates)
-        self.date.pack(side="left", fill="x", expand=True)
-        ttk.Button(dates, text="Календарь", command=self.calendar).pack(side="left")
-        self.reset_date()
-        ttk.Label(frame, text="Описание").grid(row=2, column=0, sticky="w", pady=(8, 2))
-        self.description = ScrolledText(frame, height=3, width=30, wrap="word",
-                                        font="TkDefaultFont", relief="solid", bd=1)
-        self.description.grid(row=3, column=0, columnspan=2, sticky="ew")
-        bar = ttk.Frame(frame)
-        bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=12)
-        self.save = ttk.Button(bar, text="Добавить", command=self.add)
-        self.save.pack(side="left")
-        ttk.Button(bar, text="Очистить", command=self.clear).pack(side="left")
-        self.info = ttk.Label(bar, foreground="#ac3523")
-        self.info.pack(side="left", padx=8)
-        self.filter = ttk.Combobox(bar, state="readonly", values=("Все", *STATUSES))
-        self.filter.current(0)
-        self.filter.pack(side="right")
-        self.filter.bind("<<ComboboxSelected>>", self.refresh)
-        ttk.Label(bar, text="Статус   ").pack(side="right")
-        self.table = ttk.Treeview(frame, columns=("date", "title", "status"),
-                                  show="headings", selectmode="browse", height=6)
-        for key, label, width in (("date", "Дата и время", 155), ("title", "Заголовок", 330),
-                                  ("status", "Статус", 130)):
-            self.table.heading(key, text=label, anchor="w")
-            self.table.column(key, width=width, stretch=key == "title")
-        self.table.tag_configure(LATE, foreground="#ac3523")
-        self.table.tag_configure(DONE, foreground="#13724e")
-        self.table.grid(row=5, column=0, columnspan=2, sticky="nsew", padx=(0, 18))
-        scroll = ttk.Scrollbar(frame, command=self.table.yview)
-        scroll.grid(row=5, column=1, sticky="nse")
-        self.table.configure(yscrollcommand=scroll.set)
-        self.table.bind("<Double-1>", self.details)
-        actions = ttk.Frame(frame)
-        actions.grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
-        for label, fn in (("Подробнее", self.details), ("Изменить", self.edit), ("Готово", lambda: self.change(DONE)),
-                          ("Отменить напоминание", lambda: self.change(CANCELLED)),
-                          ("Удалить", lambda: self.change(None))):
-            ttk.Button(actions, text=label, command=fn).pack(side="left", padx=(0, 6))
-        self.footer = ttk.Frame(frame)
-        self.footer.grid(row=7, column=0, columnspan=2, sticky="ew")
+        ui.build(self)
         self.refresh()
         self.timer = root.after(100, self.tick)
         root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def toggle_theme(self):
+        self.db.set_dark(not self.dark)
+        self.dark = not self.dark
+        ui.theme(self)
+
+    def quick(self, minutes):
+        self.date.delete(0, "end")
+        self.date.insert(0, (datetime.now() + timedelta(minutes=minutes)).strftime(FORMAT))
+        self.add()
+
+    def parse_date(self):
+        value = self.date.get().strip()
+        try:
+            return datetime.strptime(value, FORMAT)
+        except ValueError:
+            return datetime.strptime(value, "%d.%m.%Y %H:%M")
 
     def error(self, kind, value, trace):
         logging.error("Ошибка приложения", exc_info=(kind, value, trace))
@@ -97,10 +60,13 @@ class App:
         win.title("Выберите дату")
         win.transient(self.root)
         try:
-            current = datetime.strptime(self.date.get(), FORMAT)
+            current = self.parse_date()
         except ValueError:
             current = datetime.now() + timedelta(minutes=5)
-        cal = Calendar(win, locale="ru_RU", selectmode="day", year=current.year,
+        bg, fg = self.colors["bg"], self.colors["fg"]
+        cal = Calendar(win, background=bg, foreground=fg, normalbackground=bg,
+                       normalforeground=fg, weekendbackground=bg, weekendforeground=fg,
+                       headersbackground=bg, headersforeground=fg, locale="ru_RU", selectmode="day", year=current.year,
                        month=current.month, day=current.day, mindate=datetime.now().date())
         cal.pack()
 
@@ -115,13 +81,19 @@ class App:
     def edit(self):
         row = self.selected()
         if row:
+            if (self.title.get() or self.description.get("1.0", "end-1c")) and not messagebox.askyesno(
+                    "Изменить", "Заменить содержимое формы выбранной записью?"):
+                return
             self.clear()
+            self.heading.configure(text="Редактирование")
+            self.priority.set(row["priority"])
+            self.cycle.set(row["cycle"])
             self.editing = row["id"]
             self.title.insert(0, row["title"])
             self.description.insert("1.0", row["description"])
             self.date.delete(0, "end")
             self.date.insert(0, display(row))
-            self.save.configure(text="Сохранить и запланировать")
+            self.save.configure(text="Сохранить")
 
     def reset_date(self):
         self.date.delete(0, "end")
@@ -132,23 +104,29 @@ class App:
         if not title:
             return messagebox.showwarning("Заголовок", "Введите заголовок напоминания.")
         try:
-            due = datetime.strptime(self.date.get().strip(), FORMAT)
+            due = self.parse_date()
         except ValueError:
             return messagebox.showwarning("Дата и время", "Используйте формат ДД.ММ.ГГГГ ЧЧ:ММ.")
         if due <= datetime.now():
             return messagebox.showwarning("Дата и время", "Выберите время в будущем.")
-        values = (title, self.description.get("1.0", "end-1c"), due)
+        values = (title, self.description.get("1.0", "end-1c"), due,
+                  self.priority.get(), self.cycle.get())
         if self.editing is None:
             self.db.add(*values)
         else:
             self.db.edit(self.editing, *values)
             self.hide_popup(self.editing)
         self.filter.current(0)
+        if self.query.get():
+            self.query.set("")
         self.clear()
         self.refresh()
 
     def clear(self):
         self.editing = None
+        self.heading.configure(text="Новое напоминание")
+        self.priority.current(1)
+        self.cycle.current(0)
         self.save.configure(text="Добавить")
         self.title.delete(0, "end")
         self.description.delete("1.0", "end")
@@ -156,12 +134,18 @@ class App:
 
     def refresh(self, event=None):
         selected = self.table.selection()
-        self.table.delete(*self.table.get_children())
         status = self.filter.get() if self.filter.current() else None
-        self.visible = {str(r["id"]): r for r in self.db.rows(status)}
+        try:
+            rows = self.db.rows(status, self.query.get())
+        except sqlite3.Error:
+            self.failed = True
+            raise
+        self.visible = {str(r["id"]): r for r in rows}
+        self.table.delete(*self.table.get_children())
+        self.count.configure(text=f"Задачи  ·  {len(self.visible)}")
         for key, r in self.visible.items():
             self.table.insert("", "end", iid=key, tags=(r["status"],),
-                              values=(display(r), r["title"], r["status"]))
+                              values=(display(r), r["title"], r["priority"], r["cycle"], r["status"]))
         if selected and selected[0] in self.visible:
             self.table.selection_set(selected[0])
 
@@ -178,13 +162,15 @@ class App:
             win.title(display(row) + " · " + row["status"])
             self.show_text(win, row)
 
-    @staticmethod
-    def show_text(win, row):
+    def show_text(self, win, row):
         text = ScrolledText(win, width=48, height=9, wrap="word", font=("Segoe UI", 11),
                             padx=14, pady=10, relief="flat")
+        win.body = text
+        text.configure(**self.colors)
         text.pack(fill="both", expand=True)
         text.tag_configure("heading", font=("Segoe UI", 14, "bold"))
         text.insert("end", row["title"] + "\n\n", "heading")
+        text.insert("end", f'{row["priority"]} приоритет   ·   {row["cycle"]}\n\n')
         text.insert("end", row["description"])
         text.configure(state="disabled")
 
@@ -199,8 +185,10 @@ class App:
             self.db.delete(key)
         else:
             return
-        if self.editing == key:
-            self.clear()
+        if self.editing == key and not status:
+            self.editing = None
+            self.heading.configure(text="Черновик")
+            self.save.configure(text="Добавить")
         self.hide_popup(key)
         self.refresh()
 
@@ -235,17 +223,18 @@ class App:
         bar = ttk.Frame(win, padding=10)
         bar.pack(side="bottom", fill="x")
         ttk.Button(bar, text="Готово", command=lambda: self.dismiss(DONE)).pack(side="left")
-        ttk.Button(bar, text="Отменено", command=lambda: self.dismiss(CANCELLED)).pack(side="left")
-        ttk.Button(bar, text="Отложить на 5 мин", command=self.snooze).pack(side="left")
+        ttk.Button(bar, text="Отменить серию" if row["cycle"] != "Без повтора" else "Отменить", command=lambda: self.dismiss(CANCELLED)).pack(side="left")
+        delay = ttk.Frame(win, padding=8)
+        delay.pack(side="bottom", fill="x")
+        ttk.Label(delay, text="Отложить на", style="Muted.TLabel").pack(anchor="w")
+        ui.shortcuts(delay, self.snooze)
         ttk.Button(bar, text="Закрыть", command=self.dismiss).pack(side="right")
         self.show_text(win, row)
         win.lift()
         win.bell()
 
-    def snooze(self):
-        row = self.active
-        self.db.edit(row["id"], row["title"], row["description"],
-                     datetime.now() + timedelta(minutes=5))
+    def snooze(self, minutes=5):
+        self.db.snooze(self.active["id"], datetime.now() + timedelta(minutes=minutes))
         self.complete_popup()
 
     def dismiss(self, status=None):
@@ -257,8 +246,6 @@ class App:
 
     def complete_popup(self):
         key = self.active["id"]
-        if self.editing == key:
-            self.clear()
         self.hide_popup(key)
         self.refresh()
         self.notify()
