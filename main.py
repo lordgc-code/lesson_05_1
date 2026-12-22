@@ -1,3 +1,7 @@
+import logging
+import sqlite3
+from tkcalendar import Calendar
+from desktop import Desktop, single_instance
 import os
 import tkinter as tk
 from datetime import datetime, timedelta
@@ -17,11 +21,15 @@ def display(row):
 class App:
     def __init__(self, root, db):
         self.root, self.db = root, db
-        self.queue = []
+        self.editing = None
+        self.active = None
+        self.desktop = None
+        self.failed = False
+        root.report_callback_exception = self.error
         self.popup = None
-        root.title("Мои напоминания")
-        root.geometry("860x590")
-        root.minsize(720, 510)
+        root.title("Мои напоминания 2.0")
+        root.geometry("940x630")
+        root.minsize(840, 550)
         style = ttk.Style()
         style.configure("Treeview", rowheight=30)
         frame = ttk.Frame(root, padding=18)
@@ -32,8 +40,11 @@ class App:
         self.title = ttk.Entry(frame)
         self.title.grid(row=1, column=0, sticky="ew", padx=(0, 12))
         ttk.Label(frame, text="Дата и время (ДД.ММ.ГГГГ ЧЧ:ММ)").grid(row=0, column=1)
-        self.date = ttk.Entry(frame)
-        self.date.grid(row=1, column=1, sticky="ew")
+        dates = ttk.Frame(frame)
+        dates.grid(row=1, column=1, sticky="ew")
+        self.date = ttk.Entry(dates)
+        self.date.pack(side="left", fill="x", expand=True)
+        ttk.Button(dates, text="Календарь", command=self.calendar).pack(side="left")
         self.reset_date()
         ttk.Label(frame, text="Описание").grid(row=2, column=0, sticky="w", pady=(8, 2))
         self.description = ScrolledText(frame, height=3, width=30, wrap="word",
@@ -41,7 +52,11 @@ class App:
         self.description.grid(row=3, column=0, columnspan=2, sticky="ew")
         bar = ttk.Frame(frame)
         bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=12)
-        ttk.Button(bar, text="Добавить напоминание", command=self.add).pack(side="left")
+        self.save = ttk.Button(bar, text="Добавить", command=self.add)
+        self.save.pack(side="left")
+        ttk.Button(bar, text="Очистить", command=self.clear).pack(side="left")
+        self.info = ttk.Label(bar, foreground="#ac3523")
+        self.info.pack(side="left", padx=8)
         self.filter = ttk.Combobox(bar, state="readonly", values=("Все", *STATUSES))
         self.filter.current(0)
         self.filter.pack(side="right")
@@ -62,15 +77,51 @@ class App:
         self.table.bind("<Double-1>", self.details)
         actions = ttk.Frame(frame)
         actions.grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
-        for label, fn in (("Подробнее", self.details), ("Готово", lambda: self.change(DONE)),
+        for label, fn in (("Подробнее", self.details), ("Изменить", self.edit), ("Готово", lambda: self.change(DONE)),
                           ("Отменить напоминание", lambda: self.change(CANCELLED)),
                           ("Удалить", lambda: self.change(None))):
             ttk.Button(actions, text=label, command=fn).pack(side="left", padx=(0, 6))
-        ttk.Label(frame, text="Для уведомлений оставьте приложение открытым. Окно можно свернуть.",
-                  foreground="#49566a").grid(row=7, column=0, columnspan=2, sticky="w")
+        self.footer = ttk.Frame(frame)
+        self.footer.grid(row=7, column=0, columnspan=2, sticky="ew")
         self.refresh()
         self.timer = root.after(100, self.tick)
         root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def error(self, kind, value, trace):
+        logging.error("Ошибка приложения", exc_info=(kind, value, trace))
+        messagebox.showerror("Напоминания", f"Не удалось выполнить действие.\n{value}",
+                             parent=self.popup or self.root)
+
+    def calendar(self):
+        win = tk.Toplevel(self.root)
+        win.title("Выберите дату")
+        win.transient(self.root)
+        try:
+            current = datetime.strptime(self.date.get(), FORMAT)
+        except ValueError:
+            current = datetime.now() + timedelta(minutes=5)
+        cal = Calendar(win, locale="ru_RU", selectmode="day", year=current.year,
+                       month=current.month, day=current.day, mindate=datetime.now().date())
+        cal.pack()
+
+        def apply_date():
+            chosen = datetime.combine(cal.selection_get(), current.time())
+            self.date.delete(0, "end")
+            self.date.insert(0, chosen.strftime(FORMAT))
+            win.destroy()
+
+        ttk.Button(win, text="Выбрать", command=apply_date).pack()
+
+    def edit(self):
+        row = self.selected()
+        if row:
+            self.clear()
+            self.editing = row["id"]
+            self.title.insert(0, row["title"])
+            self.description.insert("1.0", row["description"])
+            self.date.delete(0, "end")
+            self.date.insert(0, display(row))
+            self.save.configure(text="Сохранить и запланировать")
 
     def reset_date(self):
         self.date.delete(0, "end")
@@ -84,12 +135,24 @@ class App:
             due = datetime.strptime(self.date.get().strip(), FORMAT)
         except ValueError:
             return messagebox.showwarning("Дата и время", "Используйте формат ДД.ММ.ГГГГ ЧЧ:ММ.")
-        self.db.add(title, self.description.get("1.0", "end-1c"), due)
+        if due <= datetime.now():
+            return messagebox.showwarning("Дата и время", "Выберите время в будущем.")
+        values = (title, self.description.get("1.0", "end-1c"), due)
+        if self.editing is None:
+            self.db.add(*values)
+        else:
+            self.db.edit(self.editing, *values)
+            self.hide_popup(self.editing)
+        self.filter.current(0)
+        self.clear()
+        self.refresh()
+
+    def clear(self):
+        self.editing = None
+        self.save.configure(text="Добавить")
         self.title.delete(0, "end")
         self.description.delete("1.0", "end")
         self.reset_date()
-        self.filter.current(0)
-        self.refresh()
 
     def refresh(self, event=None):
         selected = self.table.selection()
@@ -136,24 +199,34 @@ class App:
             self.db.delete(key)
         else:
             return
-        if self.queue and self.queue[0]["id"] == key:
-            self.dismiss()
-        else:
-            self.queue = [r for r in self.queue if r["id"] != key]
+        if self.editing == key:
+            self.clear()
+        self.hide_popup(key)
         self.refresh()
 
     def tick(self):
-        self.timer = self.root.after(1000, self.tick)
-        expired = self.db.expire(datetime.now())
-        if expired:
-            self.queue.extend(sorted(expired, key=lambda r: (r["due"], r["id"])))
-            self.refresh()
+        try:
+            changed = self.db.expire(datetime.now())
+            if changed or self.failed:
+                self.refresh()
             self.notify()
+            self.failed = False
+            self.info.configure(text="")
+        except sqlite3.Error:
+            if not self.failed:
+                logging.exception("Ошибка проверки базы")
+            self.failed = True
+            self.info.configure(text="База недоступна. Повтор через 5 с.")
+        finally:
+            self.timer = self.root.after(5000 if self.failed else 1000, self.tick)
 
     def notify(self):
-        if self.popup or not self.queue:
+        if self.popup:
             return
-        row = self.queue[0]
+        row = self.db.next_due()
+        if row is None:
+            return
+        self.active = row
         # Independent top-level window stays visible when the main window is minimized.
         win = self.popup = tk.Toplevel(self.root)
         win.title("Напоминание · " + display(row))
@@ -163,29 +236,64 @@ class App:
         bar.pack(side="bottom", fill="x")
         ttk.Button(bar, text="Готово", command=lambda: self.dismiss(DONE)).pack(side="left")
         ttk.Button(bar, text="Отменено", command=lambda: self.dismiss(CANCELLED)).pack(side="left")
+        ttk.Button(bar, text="Отложить на 5 мин", command=self.snooze).pack(side="left")
         ttk.Button(bar, text="Закрыть", command=self.dismiss).pack(side="right")
         self.show_text(win, row)
         win.lift()
         win.bell()
 
+    def snooze(self):
+        row = self.active
+        self.db.edit(row["id"], row["title"], row["description"],
+                     datetime.now() + timedelta(minutes=5))
+        self.complete_popup()
+
     def dismiss(self, status=None):
         if status:
-            self.db.finish(self.queue[0]["id"], status)
-            self.refresh()
-        self.queue.pop(0)
-        self.popup.destroy()
-        self.popup = None
+            self.db.finish(self.active["id"], status)
+        else:
+            self.db.acknowledge(self.active["id"])
+        self.complete_popup()
+
+    def complete_popup(self):
+        key = self.active["id"]
+        if self.editing == key:
+            self.clear()
+        self.hide_popup(key)
+        self.refresh()
         self.notify()
+
+    def hide_popup(self, key):
+        if self.active and self.active["id"] == key:
+            self.popup.destroy()
+            self.popup = self.active = None
 
     def close(self):
         self.root.after_cancel(self.timer)
+        if self.desktop:
+            self.desktop.stop()
         self.db.close()
         self.root.destroy()
 
 
-if __name__ == "__main__":
-    folder = Path(os.environ["LOCALAPPDATA"]) / "Lesson05Reminders"
-    folder.mkdir(parents=True, exist_ok=True)
+def main():
     window = tk.Tk()
-    App(window, Database(folder / "reminders.sqlite3"))
-    window.mainloop()
+    window.withdraw()
+    try:
+        if not single_instance():
+            messagebox.showinfo("Напоминания", "Программа уже запущена. Проверьте панель задач и трей.")
+            return
+        folder = Path(os.environ["LOCALAPPDATA"]) / "Lesson05Reminders"
+        folder.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(filename=folder / "errors.log", encoding="utf-8", level=logging.WARNING)
+        app = App(window, Database(folder / "reminders.sqlite3"))
+        window.deiconify()
+        app.desktop = Desktop(app)
+        window.mainloop()
+    except (OSError, sqlite3.Error) as exc:
+        logging.exception("Ошибка запуска")
+        messagebox.showerror("Не удалось запустить напоминания", str(exc))
+
+
+if __name__ == "__main__":
+    main()

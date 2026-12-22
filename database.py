@@ -21,6 +21,29 @@ class Database:
             CREATE INDEX IF NOT EXISTS by_status_due ON reminders(status, due);
         """)
 
+        columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(reminders)")}
+        if "ack" not in columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE reminders ADD COLUMN ack INTEGER NOT NULL DEFAULT 0")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS pending ON reminders(status, ack, due)")
+
+    def next_due(self):
+        return self.conn.execute(
+            "SELECT * FROM reminders WHERE status=? AND ack=0 ORDER BY due,id LIMIT 1",
+            (LATE,)
+        ).fetchone()
+
+    def acknowledge(self, key):
+        with self.conn:
+            self.conn.execute("UPDATE reminders SET ack=1 WHERE id=?", (key,))
+
+    def edit(self, key, title, description, due):
+        with self.conn:
+            self.conn.execute(
+                "UPDATE reminders SET title=?, description=?, due=?, status=?, ack=0 WHERE id=?",
+                (title.strip(), description, due.isoformat(timespec="seconds"), WAITING, key)
+            )
+
     def add(self, title, description, due):
         with self.conn:
             return self.conn.execute(
@@ -47,9 +70,9 @@ class Database:
     def expire(self, now):
         with self.conn:
             return self.conn.execute(
-                "UPDATE reminders SET status=? WHERE status=? AND due<=? RETURNING *",
+                "UPDATE reminders SET status=? WHERE status=? AND due<=?",
                 (LATE, WAITING, now.isoformat(timespec="seconds"))
-            ).fetchall()
+            ).rowcount
 
     def close(self):
         self.conn.close()
